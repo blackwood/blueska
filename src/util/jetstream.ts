@@ -21,11 +21,19 @@ export type JetstreamEvent = {
 // If the stored cursor looks like an old seq number, start fresh from the live stream.
 const MIN_JETSTREAM_CURSOR = 1_000_000_000_000_000
 
+// Posts and likes arrive many times a second, so a silent minute means the
+// connection is dead even if the socket never reports it.
+const IDLE_TIMEOUT_MS = 60_000
+
 export abstract class JetstreamSubscriptionBase {
   private stopped = false
   public lastEventAt = 0
 
-  constructor(public db: Database, public service: string) {}
+  constructor(
+    public db: Database,
+    public service: string,
+    private idleTimeoutMs = IDLE_TIMEOUT_MS,
+  ) {}
 
   abstract handleEvent(evt: JetstreamEvent): Promise<void>
 
@@ -39,8 +47,14 @@ export abstract class JetstreamSubscriptionBase {
 
     const ws = new WebSocket(url)
     let eventCount = 0
+    // terminate() emits 'close', which takes the normal reconnect path
+    const watchdog = setTimeout(() => {
+      console.error('jetstream subscription idle, terminating')
+      ws.terminate()
+    }, this.idleTimeoutMs)
 
     ws.on('message', (data: WebSocket.RawData) => {
+      watchdog.refresh()
       try {
         const evt: JetstreamEvent = JSON.parse(data.toString())
         this.lastEventAt = Date.now()
@@ -62,6 +76,7 @@ export abstract class JetstreamSubscriptionBase {
     })
 
     ws.on('close', () => {
+      clearTimeout(watchdog)
       if (!this.stopped) {
         console.error('jetstream subscription closed, reconnecting...')
         setTimeout(
